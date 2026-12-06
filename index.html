@@ -2984,16 +2984,7 @@ window.__m10Watch = setTimeout(function () {
     <div class="drops" id="winDrops"></div>
     <div class="endstats">
       本关分数 Score：<b id="winScore">0</b><br>
-      <span id="winBonusLine" style="display:none;">余步爆炸奖励 Bonus Blasts：<b id="winBonus">+0</b><br></span>
-      共消除 Tiles Cleared：<b id="winTiles">0</b> 格<br>
-      <span id="winGoalDigitLine">目标数字 Goal Digit <b id="winGoalDigit">0</b>：<b id="winGoalCleared">0</b> / <span id="winGoalTarget">0</span><br></span>
-      <span id="winGoalBoatLine" style="display:none;">目标 Goal：<b>击沉小船达成</b>（击沉 1 / 1 条）<br></span>
-      <span id="winGoalIceLine" style="display:none;">破冰 Ice Shattered：<b id="winIceValue">0</b> / <span id="winIceTarget">0</span> 块<br></span>
-      <span id="winGoalObLine" style="display:none;">目标 Goal：<b id="winObName">障碍</b> 已消除 <b id="winObValue">0</b> / <span id="winObTarget">0</span> 个<br></span>
-      用掉步数 Moves Used：<b id="winMoves">0</b><br>
-      本关最高 Level Best：<b id="winBest">0</b>
     </div>
-    <p id="winThresholds"></p>
     <p id="winRainbow" style="display:none;"></p>
     <p id="winNote"></p>
     <button class="bigbtn" id="nextBtn" type="button">下一关 Next</button>
@@ -10418,47 +10409,9 @@ function showWinPanel(K) {
   rainbowEl.textContent = rainbow ? "七彩水珠！Rainbow Drops!" : "";
   rainbowEl.style.display = rainbow ? "" : "none";
   document.getElementById("winScore").textContent = score;
-  var bonusLine = document.getElementById("winBonusLine");
-  if (K > 0) {
-    bonusLine.style.display = "";
-    document.getElementById("winBonus").textContent = "+" + conversionBonus;
-  } else {
-    bonusLine.style.display = "none";
-  }
-  // v0.13.0: the tiles result rides the panel too — the total
-  // includes any tiles the conversion blasts cleared.
-  document.getElementById("winTiles").textContent = tilesClearedTotal;
-  // v0.14.0: the digit-goal result （目标数字 X：M / N).
-  document.getElementById("winGoalDigit").textContent = goalDigit;
-  document.getElementById("winGoalCleared").textContent = goalDigitCleared;
-  document.getElementById("winGoalTarget").textContent = attemptDigitGoal || LEVELS[levelIndex].digitGoal; // CAL v1.9.0: attempt goal
-  // Goal-type lines (v0.15.1): boat levels replace the digit
-  // line with the sinking note; dual levels keep the digit line
-  // and add the ice result under it.
-  var winGt = LEVELS[levelIndex].goalType || "digit";
-  document.getElementById("winGoalDigitLine").style.display = (winGt === "boat" || winGt === "obstacle") ? "none" : "";
-  document.getElementById("winGoalBoatLine").style.display = winGt === "boat" ? "" : "none";
-  document.getElementById("winGoalIceLine").style.display = winGt === "dual" ? "" : "none";
-  document.getElementById("winGoalObLine").style.display = winGt === "obstacle" ? "" : "none";
-  if (winGt === "obstacle") {
-    document.getElementById("winObName").textContent = OB_KIND_NAMES[LEVELS[levelIndex].obKind] || "障碍";
-    document.getElementById("winObValue").textContent = obstacleGoalCleared;
-    document.getElementById("winObTarget").textContent = LEVELS[levelIndex].obGoal || 0;
-  }
-  if (winGt === "dual2") {
-    document.getElementById("winGoalDigit").textContent = goalDigit + "+" + goalDigit2;
-    document.getElementById("winGoalCleared").textContent = goalDigitCleared + "+" + goalDigit2Cleared;
-    document.getElementById("winGoalTarget").textContent = (attemptDigitGoal || 0) + "+" + (attemptDigitGoal2 || 0);
-  }
-  if (winGt === "dual") {
-    document.getElementById("winIceValue").textContent = iceShattered;
-    document.getElementById("winIceTarget").textContent = LEVELS[levelIndex].iceGoal || 0;
-  }
-  document.getElementById("winMoves").textContent = movesUsed;
-  document.getElementById("winBest").textContent = lvlBest;
-  var th = dropThresholds();
-  document.getElementById("winThresholds").textContent =
-    "一滴 " + th[0] + " · 两滴 " + th[1] + " · 三滴 " + th[2];
+  // Playtest build (Li 2026-12-06): the win panel is score-only —
+  // the stat-row fills (bonus / tiles / goal / moves / best /
+  // thresholds) were removed together with their HTML rows.
   var isLast = levelIndex >= LEVELS.length - 1;
   document.getElementById("winNote").textContent = isLast ?
     "前 " + LEVELS.length + " 关全部通关！更多关卡开发中，先重玩刷三滴吧！" : "";
