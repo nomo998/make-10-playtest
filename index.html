@@ -3002,7 +3002,6 @@ window.__m10Watch = setTimeout(function () {
       <span id="loseGoalIceLine" style="display:none;">破冰 Ice：已破 <b id="loseIceValue">0</b> / <span id="loseIceTarget">0</span> 块，还差 <b id="loseIceGap">0</b> 块<br></span>
       <span id="loseGoalObLine" style="display:none;"><b id="loseObName">障碍</b> Obstacles：已消除 <b id="loseObValue">0</b> / <span id="loseObTarget">0</span> 个，还差 <b id="loseObGap">0</b> 个<br></span>
       <span id="loseScoreGateLine" style="display:none;">目标完成啦，但分数还差 <b id="loseScoreGap">0</b> 分（过关线 <b id="loseScoreLine">0</b> 分）<br></span>
-      本关最高 Level Best：<b id="loseBest">0</b>
     </div>
     <p id="loseAdvice">步数用完了，小狐狸还在河这边。再试一次：优先连上带目标数字的链——目标数字在本关出现得更多，盯着它消！</p>
     <button class="bigbtn" id="retryBtn" type="button">重试本关 Retry</button>
@@ -3098,9 +3097,36 @@ var ROWS = 10;
 var FISH_RATE = 0.05;          // ~5% of tiles are fish tiles
 var HINT_MAX_PATH = 6;
 var IDLE_HINT_MS = 15000;      // free auto-hint after 15s with NO board
-                               // operation at all (v0.7.6, Li's rule)
+                               // operation at all (v0.7.6, Li's rule);
+                               // since the 2026-12-06 hint redo this is
+                               // only the FIRST cadence tier — see
+                               // HINT_CADENCE_MS below.
 var HINT_MAX_GROUPS = 24;      // distinct make-10 groups the solver collects
-var AUTO_HINT_MAX_SAME = 3;    // auto-hint re-shows one group at most 3 times in a row
+var AUTO_HINT_MAX_SAME = 3;    // legacy rotation knob (pre-2026-12-06):
+                               // the auto-hint no longer rotates groups —
+                               // every firing recomputes the BEST path.
+/* HINT REDO (Li, 2026-12-06 23:41): the idle hint always shows the
+   FULL best path on every level, and the idle cadence escalates —
+   15s of board inactivity -> hint; still no action -> +10s -> hint;
+   still none -> every 5s until the player acts (drag / prop), which
+   clears the highlight and resets the cadence to the 15s tier.
+   This supersedes the BATCH D2 reform (L6+ start-tile-only hints),
+   which Li scrapped as useless ("只显示一个数而已"). */
+var HINT_CADENCE_MS = [15000, 10000, 5000];
+var hintTier = 0;              // index into HINT_CADENCE_MS (clamped)
+/* Best-path value function weights (tunable): the hint scores every
+   legal make-10 path on the live board and shows the best one.
+   Goal-digit tiles dominate; then the chain-effect tier the path
+   would fire; the endpoint carrying an animal (its small skill
+   would fire); fx tiles inside the path; obstacle cells the chain
+   effect would hit; path length as the base term. */
+var HINT_W_GOAL = 100;         // per goal-digit tile in the path
+var HINT_W_TIER = 12;          // per chain-effect tier (0..4)
+var HINT_W_ANIMAL_END = 25;    // endpoint tile carries an animal
+var HINT_W_FX = 15;            // per fx (special) tile in the path
+var HINT_W_OBHIT = 8;          // per obstacle cell the effect would hit
+var HINT_W_LEN = 3;            // per path tile
+var HINT_SEARCH_NODE_CAP = 120000; // DFS node budget for the best-path search
 /* The 5-move minimum-win gate (v0.6.1) was REMOVED in v0.14.0
    (Li): a level is won the moment its goal is met at a settle
    point — even on move 1. Do not reintroduce a movesUsed gate
@@ -4555,12 +4581,18 @@ var confirmMode = null;
    being offered over the map (the start screen before v0.9.1),
    or null. */
 var pendingResume = null;
-/* Hint rotation state (valid only for the current board state;
-   reset whenever the board materially changes) */
+/* Hint state (valid only for the current board state; reset
+   whenever the board materially changes). hintCandidates caches
+   the distinct-group enumeration the dead-board check / reshuffle
+   use; the auto-hint itself no longer picks from it — it runs the
+   best-path search fresh at every firing (findBestHintPath).
+   autoHintSig keeps the tile-set signature of the most recently
+   SHOWN hint path: the recorder marks a clear whose tile set
+   matches it as hint-followed (see the move record in doClear). */
 var hintCandidates = null; // cached distinct groups: [{cells, sig}, ...]
-var lastHintSig = "";      // signature of the most recently shown hint group
-var autoHintSig = "";      // group the auto-hint is currently repeating
-var autoHintShown = 0;     // consecutive times autoHintSig has been auto-shown
+var lastHintSig = "";      // signature of the most recently shown hint path
+var autoHintSig = "";      // signature of the currently shown hint path
+var autoHintShown = 0;     // legacy rotation counter (unused since the redo)
 
 /* ================= DOM ================= */
 var boardWrap = document.getElementById("boardWrap");
@@ -7729,6 +7761,7 @@ boardWrap.addEventListener("pointerdown", function (e) {
     // board taps belong to the prop, never to a drag stroke.
     if (propMode) {
       touchBoard(); // a prop tap is board activity too
+      resetHintCadence(); // HINT REDO: a prop tap is player action
       handlePropTap(e);
       return;
     }
@@ -7775,6 +7808,8 @@ boardWrap.addEventListener("pointerdown", function (e) {
     }
     cancelDealIn(); // CAL water skeleton: a real drag surfacing tiles cancels the deal-in
     dragging = true;
+    resetHintCadence(); // HINT REDO: a drag starting is player
+    // action — kill any visible hint, cadence back to the 15s tier
     activePointerId = e.pointerId; // v0.7.23: this pointer owns the drag
     path = [startCell];
     lastDragX = e.clientX; lastDragY = e.clientY;
@@ -7955,6 +7990,8 @@ function showDragCost() {
    the goal (checkLevelEnd's lose branch, inlined here because
    no settle runs for a failed drag). */
 function chargeFailedDrag() {
+  resetHintCadence(); // HINT REDO: a charged failed drag settled —
+  // player action, the idle cadence restarts from the 15s tier
   movesUsed++;
   movesLeft--;
   showDragCost();
@@ -8075,6 +8112,8 @@ function resetHintRotation() {
   lastHintSig = "";
   autoHintSig = "";
   autoHintShown = 0;
+  hintTier = 0; // HINT REDO: a fresh board state (level start,
+  // resume, undo, shuffle) also restarts the idle cadence at 15s
 }
 /* Dead-board check, run whenever the board settles (level start,
    after a clear + refill): if NO one-stroke path on the board sums
@@ -8218,40 +8257,93 @@ function doReshuffle() {
       if (!isBlocked(r, c)) tileEls[r][c].classList.add("reshuffle");
   return true;
 }
-/* The candidate right after the group with signature `sig`
-   (wrapping around); groups[0] when sig is unknown. */
-function nextHintGroup(groups, sig) {
-  for (var i = 0; i < groups.length; i++)
-    if (groups[i].sig === sig) return groups[(i + 1) % groups.length];
-  return groups[0];
+/* ============ HINT REDO (Li, 2026-12-06 23:41): best-path search ============
+   The hint no longer rotates through enumerated groups and never
+   shows a start tile alone: EVERY firing searches the live board
+   for the most valuable make-10 path and lights the whole path.
+   The search enumerates ORDERED one-stroke paths (orthogonal, no
+   repeats, length <= HINT_MAX_PATH, sum exactly 10) — orderings
+   matter because the chain effect and the endpoint animal skill
+   depend on which tile is LAST, so the same tile set traced two
+   ways is two candidates. Enumeration is deterministic (row-major
+   starts, fixed direction order) and value ties keep the earliest
+   candidate found, so the same board always yields the same hint.
+   A node budget (HINT_SEARCH_NODE_CAP) bounds the search; with
+   sum-pruning (digits >= 1, partial sums must stay < 10) and the
+   length cap, real boards finish far below it. */
+/* Score one complete path by the value function (weights above):
+   goal-digit tiles first, then the chain effect it would fire
+   (tier + the obstacle cells inside its range), an animal on the
+   endpoint (its small skill would trigger), fx tiles in the path,
+   and raw length. The effect is priced with the CURRENT combo
+   escalation, exactly as doClear would fire it. */
+function hintPathValue(cells) {
+  var v = cells.length * HINT_W_LEN;
+  var i, t;
+  for (i = 0; i < cells.length; i++) {
+    t = board[cells[i].r] && board[cells[i].r][cells[i].c];
+    if (!t) continue;
+    if ((goalDigit && t.v === goalDigit) ||
+        (goalDigit2 && t.v === goalDigit2)) v += HINT_W_GOAL;
+    if (t.fx) v += HINT_W_FX;
+  }
+  var end = board[cells[cells.length - 1].r] &&
+    board[cells[cells.length - 1].r][cells[cells.length - 1].c];
+  if (end && end.animal) v += HINT_W_ANIMAL_END;
+  var fx = specialEffectFor(cells, Math.floor((combo + 1) / 4));
+  if (fx) {
+    v += fx.tier * HINT_W_TIER;
+    for (i = 0; i < fx.extra.length; i++) {
+      var e = fx.extra[i];
+      if (isObstacle(e.r, e.c) || iceAt(e.r, e.c) > 0 || frogAt(e.r, e.c))
+        v += HINT_W_OBHIT;
+    }
+  }
+  return v;
 }
-/* Pick which group to show (auto-hint only since v0.7.13 — the
-   manual hint button is gone, so this rotation serves the free
-   auto-hint alone). The auto-hint repeats its current group, but
-   at most AUTO_HINT_MAX_SAME times in a row — then it advances to
-   the next distinct group. */
+function findBestHintPath() {
+  var dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  var visited = [];
+  var r, c;
+  for (r = 0; r < ROWS; r++) { visited.push([]); for (c = 0; c < COLS; c++) visited[r].push(false); }
+  var best = null, bestVal = -Infinity;
+  var nodes = 0;
+  function dfs(cr, cc, sum, acc) {
+    if (++nodes > HINT_SEARCH_NODE_CAP) return;
+    if (sum === 10 && acc.length >= 2) {
+      var val = hintPathValue(acc);
+      if (val > bestVal) { bestVal = val; best = acc.slice(); }
+      return;
+    }
+    if (sum >= 10 || acc.length >= HINT_MAX_PATH) return;
+    for (var i = 0; i < 4; i++) {
+      var nr = cr + dirs[i][0], nc = cc + dirs[i][1];
+      if (nr < 0 || nr >= ROWS || nc < 0 || nc >= COLS || visited[nr][nc]) continue;
+      if (isBlocked(nr, nc)) continue; // same reachability as the group solver
+      visited[nr][nc] = true;
+      acc.push({ r: nr, c: nc });
+      dfs(nr, nc, sum + board[nr][nc].v, acc);
+      acc.pop();
+      visited[nr][nc] = false;
+      if (nodes > HINT_SEARCH_NODE_CAP) return;
+    }
+  }
+  for (r = 0; r < ROWS; r++)
+    for (c = 0; c < COLS; c++) {
+      if (isBlocked(r, c)) continue;
+      visited[r][c] = true;
+      dfs(r, c, board[r][c].v, [{ r: r, c: c }]);
+      visited[r][c] = false;
+      if (nodes > HINT_SEARCH_NODE_CAP) return best;
+    }
+  return best;
+}
+/* Pick which path to show. Kept under its old name (the harness
+   and verify scripts call it): it now returns the BEST path on
+   the live board, recomputed at every call — the board may have
+   changed since the last firing (effects, flow, frog hops). */
 function pickHintPath() {
-  var groups = getHintCandidates();
-  if (!groups.length) return null;
-  if (groups.length === 1) {
-    lastHintSig = groups[0].sig;
-    autoHintSig = groups[0].sig;
-    autoHintShown++;
-    return groups[0].cells;
-  }
-  if (autoHintSig && autoHintShown < AUTO_HINT_MAX_SAME) {
-    for (var i = 0; i < groups.length; i++)
-      if (groups[i].sig === autoHintSig) {
-        autoHintShown++;
-        lastHintSig = autoHintSig;
-        return groups[i].cells;
-      }
-  }
-  var adv = nextHintGroup(groups, lastHintSig);
-  autoHintSig = adv.sig;
-  autoHintShown = 1;
-  lastHintSig = adv.sig;
-  return adv.cells;
+  return findBestHintPath();
 }
 function showHint(pathCells) {
   clearHint();
@@ -8266,38 +8358,52 @@ function clearHint() {
     for (var c = 0; c < COLS; c++)
       tileEls[r][c].classList.remove("hinted");
 }
+/* HINT REDO: the player ACTED (a drag started on the board, a
+   prop was used, a clear or a charged failed drag settled) —
+   any visible hint dies immediately and the idle cadence resets
+   to the 15s tier. Called from the pointerdown drag start, the
+   prop-mode board tap, spendProp (all four props funnel through
+   it), doClear and chargeFailedDrag. */
+function resetHintCadence() {
+  hintTier = 0;
+  clearHint();
+}
 /* Fire the (free, automatic) hint. Hints are AUTO-ONLY since
    v0.7.13 (Li's decision): the manual hint button and its
    3-uses-per-level limit were removed because this free auto-hint
    covers the need — there is no use counter anywhere anymore.
-   Firing a hint still refreshes the board-interaction timestamp,
-   so the next auto-hint comes a full IDLE_HINT_MS later. */
+   HINT REDO (Li, 2026-12-06 23:41): the hint ALWAYS shows the
+   full best path (findBestHintPath), on every level — the BATCH
+   D2 rule (L1-L5 full path, L6+ start tile only) is abolished.
+   Firing restarts the idle clock AND escalates the cadence tier
+   (15s -> 10s -> 5s -> 5s ...): the tier only falls back to 15s
+   when the player acts (resetHintCadence). */
 function useHint() {
   if (!playing || paused || animating) return false;
   if (fxTutorial) return false; // CAL fx tutorials: no hint may
-  // paint over the spotlight lesson (this also silences the 15s
-  // idle auto-hint, which funnels through here)
+  // paint over the spotlight lesson (this also silences the idle
+  // auto-hint, which funnels through here)
   var p = pickHintPath();
   if (p) {
-    // BATCH D2 (auto-hint reform — MODERATE DEFAULT, flagged for
-    // Li: he never picked among the options): full-path hints
-    // only on L1-L5; from L6 on, the idle hint lights ONLY the
-    // suggested path's START tile, so the player still has to
-    // find the route themselves (batch-1 playtest: a tester
-    // stopped thinking and just followed the full-path hint).
-    showHint(levelIndex >= 5 ? [p[0]] : p);
+    showHint(p);
+    autoHintSig = hintGroupSig(p); // the recorder flags a clear of
+    lastHintSig = autoHintSig;     // this exact tile set as hint-led
     showToast("提示：试试发亮的这条 · Hint");
   } else {
     showToast("暂时没找到现成的凑十 · No combo found");
   }
   lastBoardInteractAt = performance.now(); // a hint use is activity too
+  hintTier = Math.min(hintTier + 1, HINT_CADENCE_MS.length - 1);
   return !!p;
 }
-/* Free auto-hint (v0.7.6, Li's rule): fires only after IDLE_HINT_MS
-   (15s) of TOTAL board inactivity — no pointerdown, no pointermove,
-   no clear, no hint use anywhere in that span. Any board operation
-   restarts the countdown from zero (see touchBoard), so a player who
-   is actively working the board is never interrupted by it. The
+/* Free auto-hint (v0.7.6, Li's rule; cadence redone 2026-12-06):
+   fires after a full tier of TOTAL board inactivity — no
+   pointerdown, no pointermove, no clear, no hint use anywhere in
+   that span. The tier escalates 15s -> 10s -> 5s (then stays at
+   5s) while the player stays idle, and any board operation
+   restarts both the countdown and the tier (see touchBoard /
+   resetHintCadence), so a player who is actively working the
+   board is never interrupted by it. The
    checker also stays quiet while a drag is in progress. */
 setInterval(function () {
   getEnergy(); // v0.7.14: the energy tick rides this existing 500ms
@@ -8309,7 +8415,8 @@ setInterval(function () {
   if (goalLeafEl) goalLeafEl.classList.toggle("goalPulse",
     !!(playing && !paused && !dragging && (performance.now() - lastBoardInteractAt >= 8000)));
   if (!playing || paused || animating || dragging || confirmOpen || fxPanelOpen || settingsPopupOpen) return;
-  if (performance.now() - lastBoardInteractAt >= IDLE_HINT_MS) useHint();
+  if (performance.now() - lastBoardInteractAt >=
+      HINT_CADENCE_MS[Math.min(hintTier, HINT_CADENCE_MS.length - 1)]) useHint();
 }, 500);
 
 /* ================= Clearing + river flow ================= */
@@ -9547,6 +9654,8 @@ function doClear(cells, upX, upY, skill) {
   // connection. Bonus stays (combo - 1) x 20 for combo >= 2.
   combo += 1;
   lastBoardInteractAt = performance.now(); // a successful clear is board activity
+  resetHintCadence(); // HINT REDO: a settled clear is player action —
+  // the idle cadence restarts from the 15s tier
   if (combo > bestCombo) bestCombo = combo;
   var comboBonus = (combo - 1) * 20;
 
@@ -10510,7 +10619,9 @@ function loseLevel(reason) {
       "步数用完了，贝壳还没开够。再试一次：贝壳靠它上下左右的格子被消除来震碎——在贝壳旁边凑十，壳自然就开了！" :
       "步数用完了，障碍还没清够。再试一次：普通消除伤不到障碍，要连出长链放特效去打它——盯着特效的落点，让每一次爆炸都罩住障碍！") :
     "步数用完了，小狐狸还在河这边。再试一次：优先连上带目标数字的链——目标数字在本关出现得更多，盯着它消！";
-  document.getElementById("loseBest").textContent = lvlBest;
+  // Playtest build (Li 2026-12-06): the lose panel drops its
+  // best-score row — the fill went with the HTML row above; the
+  // best itself still settles via updateLevelBest earlier.
   refreshHomeBar(); // v0.8.0: keep the home currency bar current after a level ends
   loseOverlay.classList.remove("hidden");
 }
@@ -12776,6 +12887,8 @@ function spendProp(id) {
   if (bag[id] > 0) bag[id]--;
   saveBag();
   refreshPropsUI();
+  resetHintCadence(); // HINT REDO: using a prop is player action —
+  // the idle-hint cadence resets to the 15s tier
 }
 
 var propMode = null;   // null | "swap" — the armed tap-mode
